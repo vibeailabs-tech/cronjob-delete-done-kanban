@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Dọn các card Kanban đã done quá KEEP_HOURS giờ trên mọi board của Hermes.
+"""Dọn card Kanban status done cũ hơn KEEP_HOURS giờ, trên mọi board.
 
-Chạy bằng `hermes cron` ở chế độ --no-agent: stdout được gửi nguyên văn,
-stdout rỗng = im lặng. Chạy tay: python kanban_cleanup_done.py --dry-run
+Chạy bằng `hermes cron --no-agent`. Hermes bỏ shebang và chạy file .py bằng
+Python của chính Hermes. stdout khác rỗng thì gửi nguyên văn; stdout rỗng thì
+im. Exit khác 0 thì Hermes gửi báo lỗi.
+
+Board nằm ở Hermes root dùng chung (`~/.hermes/kanban.db` và
+`~/.hermes/kanban/boards/<slug>/`), không phải home của profile. Cron của
+profile nào gọi script này cũng dọn cùng một board.
 """
 import argparse
 import json
@@ -11,9 +16,11 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 KEEP_HOURS = 24
-HARD_DELETE = True  # False = chỉ archive (còn khôi phục/tra cứu được)
+HARD_DELETE = True  # False = chỉ archive, còn khôi phục được
+BATCH = 40
 
 HERMES = shutil.which("hermes") or os.path.expanduser("~/.local/bin/hermes")
 
@@ -26,27 +33,61 @@ def hermes_json(*args):
     proc = hermes(*args, "--json")
     if proc.returncode != 0:
         raise RuntimeError(f"hermes {' '.join(args)}: {proc.stderr.strip()}")
-    return json.loads(proc.stdout)
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"hermes {' '.join(args)}: stdout không phải JSON") from exc
 
 
-def expired_done_tasks(board, cutoff):
-    tasks = hermes_json("kanban", "--board", board, "list", "--status", "done")
-    # Card done thiếu completed_at thì giữ lại, không đoán.
-    return [t for t in tasks if t.get("completed_at") and t["completed_at"] < cutoff]
+def completed_epoch(value):
+    """Epoch giây. Hermes nhận int, chuỗi số, hoặc ISO-8601; giá trị hỏng thì None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
 
 
-def cleanup_board(board, cutoff, hard_delete, dry_run):
-    tasks = expired_done_tasks(board, cutoff)
-    if not tasks or dry_run:
-        return tasks, []
-    ids = [t["id"] for t in tasks]
-    steps = [("archive", *ids)] + ([("archive", "--rm", *ids)] if hard_delete else [])
+def chunks(items, size):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def archived_ids(proc):
+    prefix = "Archived "
+    return [
+        line[len(prefix):].strip()
+        for line in proc.stdout.splitlines()
+        if line.startswith(prefix)
+    ]
+
+
+def apply_batch(board, ids, hard_delete):
+    """Archive trước. `--rm` chỉ xoá card đã archive, và không gộp được vào cùng một lệnh."""
     errors = []
-    for step in steps:
-        proc = hermes("kanban", "--board", board, *step)
+    archived = []
+    for batch in chunks(ids, BATCH):
+        proc = hermes("kanban", "--board", board, "archive", *batch)
+        archived.extend(archived_ids(proc))
         if proc.returncode != 0:
             errors.append(proc.stderr.strip())
-    return tasks, errors
+    if not hard_delete:
+        return errors
+    for batch in chunks(archived, BATCH):
+        proc = hermes("kanban", "--board", board, "archive", "--rm", *batch)
+        if proc.returncode != 0:
+            errors.append(proc.stderr.strip())
+    return errors
 
 
 def main():
@@ -57,19 +98,58 @@ def main():
     args = parser.parse_args()
 
     cutoff = time.time() - args.keep_hours * 3600
-    action = "Sẽ dọn" if args.dry_run else ("Đã archive" if args.archive_only else "Đã xoá")
+    if args.dry_run:
+        action = "Sẽ dọn"
+    elif args.archive_only:
+        action = "Đã archive"
+    else:
+        action = "Đã xoá"
     failed = False
-    for board in (b["slug"] for b in hermes_json("kanban", "boards", "list")):
-        tasks, errors = cleanup_board(board, cutoff, not args.archive_only, args.dry_run)
-        if tasks:
-            print(f"[{board}] {action} {len(tasks)} card done quá {args.keep_hours:g}h:")
-            for t in tasks:
-                print(f"  - {t['id']}  {t['title']}")
+    boards = hermes_json("kanban", "boards", "list")
+    if not isinstance(boards, list):
+        raise RuntimeError("hermes kanban boards list --json không trả về một mảng")
+
+    for board in (b.get("slug") for b in boards if isinstance(b, dict)):
+        if not board:
+            continue
+        tasks = hermes_json("kanban", "--board", board, "list", "--status", "done")
+        if not isinstance(tasks, list):
+            raise RuntimeError(f"[{board}] hermes kanban list --json không trả về một mảng")
+        expired = []
+        unreadable = []
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            stamp = completed_epoch(task.get("completed_at"))
+            if stamp is None:
+                if task.get("completed_at") not in (None, ""):
+                    unreadable.append(task)
+                continue
+            if stamp < cutoff:
+                expired.append(task)
+        if unreadable:
+            print(f"[{board}] Giữ {len(unreadable)} card done vì completed_at không đọc được:")
+            for task in unreadable:
+                print(f"  - {task.get('id')}  {task.get('title')}")
+        if not expired:
+            continue
+        errors = []
+        if not args.dry_run:
+            errors = apply_batch(board, [t["id"] for t in expired], not args.archive_only)
+        print(f"[{board}] {action} {len(expired)} card done quá {args.keep_hours:g}h:")
+        for task in expired:
+            print(f"  - {task.get('id')}  {task.get('title')}")
         for err in errors:
+            if not err:
+                continue
             failed = True
             print(f"[{board}] LỖI: {err}")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except RuntimeError as exc:
+        print(f"LỖI: {exc}", file=sys.stderr)
+        sys.exit(1)
